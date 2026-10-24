@@ -26,7 +26,7 @@ constexpr std::size_t kMaximumResult = 64ULL * 1024 * 1024;
 std::set<std::string> Fields(const GFSRequest& request) {
   if (request.waves) return {"swh", "perpw", "dirpw"};
   if (request.preset == "minimal") return {"10u", "10v"};
-  if (request.preset == "routing") return {"10u", "10v", "prmsl", "2t"};
+  if (request.preset == "routing") return {"10u", "10v", "prmsl", "2t", "gust"};
   throw HostedGfsServiceError(
       "The hosted GFS cache supports minimal/routing weather "
       "and waves; the selected weather preset requires "
@@ -247,6 +247,7 @@ std::map<int, std::vector<unsigned char>> ValidateHostedGfsBytes(
          (level != "heightAboveGround" || height != 10)) ||
         (name == "2t" && (level != "heightAboveGround" || height != 2)) ||
         (name == "prmsl" && level != "meanSea") ||
+        (name == "gust" && level != "surface") ||
         (request.waves && level != "surface"))
       throw HostedGfsServiceError(
           "Hosted GFS result changed the requested field levels");

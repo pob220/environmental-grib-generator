@@ -920,6 +920,9 @@ int main() {
         "generic GRIB2 weather/wave writer");
 
   const auto weather_fields = eg::GfsVariablesForPreset("routing");
+  Check(weather_fields.contains("var_GUST") && weather_fields.contains("lev_surface") &&
+            !eg::GfsVariablesForPreset("minimal").contains("var_GUST"),
+        "GFS routing includes surface gusts; minimal remains wind only");
   Check(weather_fields.contains("var_PRMSL") && !weather_fields.contains("var_PRES"),
         "GFS routing requests PRMSL:mean sea level, not surface PRES");
   const auto all_weather_fields = eg::GfsVariablesForPreset("all");
@@ -982,6 +985,28 @@ int main() {
   Check(generated_weather.message_count == 6 &&
             generated_weather.urls.size() == 3,
         "GFS atomic segment assembly with injectable HTTP");
+  const auto routing_gust_fixture = Temp("routing-gust.grb2");
+  eg::WriteRegularLatLonGrib2(grid, start,
+      {{0, "10u", std::vector<double>(grid.size(), 4.0), {}},
+       {0, "10v", std::vector<double>(grid.size(), -2.0), {}},
+       {0, "prmsl", std::vector<double>(grid.size(), 101500.0), {}},
+       {0, "2t", std::vector<double>(grid.size(), 285.0), {}},
+       {0, "gust", std::vector<double>(grid.size(), 15.0), {}, "surface", 0.0}},
+      routing_gust_fixture);
+  auto gust_request = weather_request;
+  gust_request.hours = 0;
+  gust_request.output = Temp("gfs-routing-gust.grb2");
+  const auto gust_bytes = fixture_bytes(routing_gust_fixture);
+  const auto gust_weather = eg::GenerateGfs(gust_request,
+      [&](const std::string& url, double) {
+        Check(url.find("var_GUST=on") != std::string::npos &&
+                  url.find("lev_surface=on") != std::string::npos,
+              "GFS HTTP request selects surface gusts");
+        return gust_bytes;
+      });
+  Check(gust_weather.message_count == 5 &&
+            gust_weather.inspection["grib2_parameter_counts"]["0:2:22"].asUInt64() == 1,
+        "GFS routing output retains decoded gust records");
   eg::GFSRequest readiness_request = weather_request;
   readiness_request.output = Temp("gfs-readiness.grb");
   readiness_request.cycle = "auto";
@@ -1063,16 +1088,17 @@ int main() {
   const auto icon = eg::GenerateDwdIconEu(
       icon_request,
       [&](const std::string&, double) { return compressed_current; });
-  Check(icon.message_count == 8 && icon.urls.size() == 4,
+  Check(icon.message_count == 10 && icon.urls.size() == 5,
         "ICON-EU decompression and atomic field assembly");
   const std::string hrrr_inventory =
       "1:0:d=20260701:UGRD:10 m above ground:anl:\n"
       "2:100:d=20260701:VGRD:10 m above ground:anl:\n"
       "3:200:d=20260701:TMP:2 m above ground:anl:\n"
       "4:300:d=20260701:PRES:surface:anl:\n"
-      "5:400:d=20260701:OTHER:surface:anl:\n";
+      "5:400:d=20260701:GUST:surface:anl:\n"
+      "6:500:d=20260701:OTHER:surface:anl:\n";
   const auto parsed_inventory = eg::ParseHrrrInventory(hrrr_inventory);
-  Check(parsed_inventory.size() == 5 && parsed_inventory[1].offset == 100,
+  Check(parsed_inventory.size() == 6 && parsed_inventory[1].offset == 100,
         "HRRR inventory parser");
   const auto hrrr_marine = eg::HrrrVariablesForPreset("marine");
   Check(hrrr_marine.contains("var_GUST") && hrrr_marine.contains("var_APCP") &&
@@ -1091,7 +1117,7 @@ int main() {
       [&](const std::string&, std::size_t, std::size_t, double) {
         return weather_downloaded;
       });
-  Check(hrrr.message_count == 8 && hrrr.urls.size() == 1,
+  Check(hrrr.message_count == 10 && hrrr.urls.size() == 1,
         "HRRR indexed field assembly");
   Check(eg::BuildEcmwfDataUrl({"20260710", "00"}, 6, false) ==
             "https://data.ecmwf.int/forecasts/20260710/00z/ifs/0p25/oper/"
@@ -1114,7 +1140,7 @@ int main() {
             "20260703T0600Z-PT0006H00M-wind_speed_at_10m.nc",
         "UKV source key parity");
   std::string ecmwf_index;
-  for (const auto& field : {"10u", "10v", "msl", "2t"}) {
+  for (const auto& field : {"10u", "10v", "msl", "2t", "10fg"}) {
     ecmwf_index += std::string("{\"_offset\":0,\"_length\":100,\"param\":\"") +
                    field +
                    "\",\"type\":\"fc\",\"step\":\"0\",\"levtype\":\"sfc\"}\n";
@@ -1132,8 +1158,14 @@ int main() {
       [&](const std::string&, std::size_t, std::size_t, double) {
         return weather_downloaded;
       });
-  Check(ecmwf.message_count == 8 && ecmwf.urls.size() == 1,
+  Check(ecmwf.message_count == 10 && ecmwf.urls.size() == 1,
         "ECMWF index and range assembly");
+  auto aifs_request = ecmwf_request;
+  aifs_request.dry_run = true;
+  aifs_request.step_hours = 6;
+  const auto aifs = eg::GenerateEcmwfOpenData(aifs_request, true);
+  Check(!aifs.variables_levels.contains("10fg"),
+        "AIFS routing does not request unpublished gusts");
   auto wrapped_current = downloaded;
   wrapped_current.insert(wrapped_current.begin(), {'w', 'r', 'a', 'p'});
   wrapped_current.insert(wrapped_current.end(), {'t', 'a', 'i', 'l'});
@@ -1497,6 +1529,7 @@ int main() {
   const auto ukv_temperature = Temp("ukv-temperature.nc");
   const auto ukv_speed = Temp("ukv-speed.nc");
   const auto ukv_direction = Temp("ukv-direction.nc");
+  const auto ukv_gust = Temp("ukv-gust.nc");
   const auto ukv_output = Temp("ukv.grb2");
   WriteUkvFixture(ukv_pressure, "pressure_at_mean_sea_level",
                   "air_pressure_at_mean_sea_level", "Pa", 101500.0);
@@ -1505,6 +1538,7 @@ int main() {
   WriteUkvFixture(ukv_speed, "wind_speed_at_10m", "wind_speed", "m s-1", 10.0);
   WriteUkvFixture(ukv_direction, "wind_direction_at_10m", "wind_from_direction",
                   "degree", 270.0);
+  WriteUkvFixture(ukv_gust, "wind_gust_at_10m", "wind_speed_of_gust", "m s-1", 15.0);
   auto bytes_from = [](const std::filesystem::path& path) {
     std::ifstream input(path, std::ios::binary | std::ios::ate);
     std::vector<unsigned char> bytes(static_cast<std::size_t>(input.tellg()));
@@ -1533,15 +1567,18 @@ int main() {
           return bytes_from(ukv_speed);
         if (url.find("wind_direction_at_10m") != std::string::npos)
           return bytes_from(ukv_direction);
+        if (url.find("wind_gust_at_10m") != std::string::npos)
+          return bytes_from(ukv_gust);
         throw std::runtime_error("unexpected UKV URL");
       });
   const auto ukv_inspection = eg::InspectGrib(ukv_output);
   Check(
-      ukv.message_count == 8 &&
+      ukv.message_count == 10 &&
+          ukv_inspection["grib2_parameter_counts"]["0:2:22"].asUInt64() == 2 &&
           ukv_inspection["short_name_counts"]["10u"].asUInt64() == 2 &&
           ukv_inspection["messages"][0]["values"]["missing_count"].asUInt64() >
               0 &&
-          std::stoull(ukv.variables_levels.at("partial_field_count")) == 8 &&
+          std::stoull(ukv.variables_levels.at("partial_field_count")) == 10 &&
           std::stod(ukv.variables_levels.at("maximum_missing_percent")) > 0.5 &&
           ukv.variables_levels.at("regrid_plan_count") == "1" &&
           std::stoull(ukv.variables_levels.at("regrid_workers")) > 0 &&
@@ -1611,6 +1648,18 @@ int main() {
     std::cerr << '\n';
   }
   Check(metno_ok, "MET Norway local NetCDF all-fields conversion");
+  auto metno_routing = metno_request;
+  metno_routing.preset = "routing";
+  metno_routing.output = Temp("metno-routing.grb2");
+  const auto routed_metno = eg::GenerateMetNoNordic(metno_routing);
+  Check(routed_metno.message_count == 30 &&
+            routed_metno.inspection["grib2_parameter_counts"]["0:2:22"].asUInt64() == 6 &&
+            !routed_metno.inspection["grib2_parameter_counts"].isMember("0:1:8"),
+        "MET Norway routing converts gusts without marine-only precipitation");
+  const auto cached_routing = eg::GenerateMetNoNordic(metno_routing);
+  Check(cached_routing.variables_levels.at("cache_hit") == "true" &&
+            cached_routing.message_count == 30,
+        "MET Norway cache preserves the five-field routing inventory");
   const auto metno_cached_output = Temp("metno-cached.grb2");
   metno_request.output = metno_cached_output;
   const auto metno_cached = eg::GenerateMetNoNordic(metno_request);

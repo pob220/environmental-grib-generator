@@ -8,6 +8,13 @@ call one implementation.
 The native executable also provides a versioned job-file interface intended
 for the OpenCPN plugin. See [docs/JOB_PROTOCOL.md](docs/JOB_PROTOCOL.md).
 
+Version 0.4.0 includes wind gusts in the `routing` weather preset for GFS,
+HRRR, UKV, MET Norway, ICON-EU and ECMWF IFS. AIFS has no published gust
+field. The minimal preset remains wind-only. Estimates and completed MET
+Norway caches account for the additional routing field. Hosted GFS failover
+requires the matching five-field cache service and rejects older results
+without gusts.
+
 Version 0.3.4 shares download-area validation with both plugin interfaces and
 reports Copernicus authentication failures with safe, actionable messages.
 Invalid areas fail before authentication or downloads; custom and date-line

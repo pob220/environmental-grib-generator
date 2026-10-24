@@ -94,17 +94,20 @@ int main(int argc, char** argv) {
     request.overwrite = true;
     auto fixture = [&](const std::vector<int>& hours,
                        eg::GFSCycle reference = eg::GFSCycle{"20261004", "12"},
-                       double west = -1) {
+                       double west = -1,
+                       std::vector<std::string> names = {"10u", "10v"}) {
       const auto grid = eg::BuildRegularGrid({west, 51, west + 1, 52}, .25);
       std::vector<eg::Grib2Field> fields;
       for (int hour : hours)
-        for (const auto& name : {"10u", "10v"})
-          fields.push_back(
-              {hour,
-               name,
-               std::vector<double>(grid.size(),
-                                   name == std::string("10u") ? 4.25 : -2.5),
-               {}});
+        for (const auto& name : names) {
+          eg::Grib2Field field{hour, name,
+              std::vector<double>(grid.size(), name == "10u" ? 4.25 : 2.5), {}};
+          if (name == "prmsl" || name == "gust") {
+            field.type_of_level = name == "prmsl" ? "meanSea" : "surface";
+            field.level = 0.0;
+          }
+          fields.push_back(std::move(field));
+        }
       const auto file = root / "fixture.grib2";
       const auto date = reference.date;
       eg::WriteRegularLatLonGrib2(
@@ -119,6 +122,17 @@ int main(int argc, char** argv) {
     const auto parts =
         eg::ValidateHostedGfsBytes(all, request, cycle, {0, 3, 6});
     Check(parts.size() == 3, "native hosted validation lost timesteps");
+    auto routing = request;
+    routing.preset = "routing";
+    const auto routing_bytes = fixture({0, 3, 6}, cycle, -1,
+                                      {"10u", "10v", "prmsl", "2t", "gust"});
+    Check(eg::ValidateHostedGfsBytes(routing_bytes, routing, cycle, {0, 3, 6}).size() == 3,
+          "hosted routing retains gusts at every forecast time");
+    Fails([&] {
+      eg::ValidateHostedGfsBytes(
+          fixture({0, 3, 6}, cycle, -1, {"10u", "10v", "prmsl", "2t"}),
+          routing, cycle, {0, 3, 6});
+    }, "hosted routing silently accepted an old cache without gusts");
     Fails(
         [&] {
           eg::ValidateHostedGfsBytes(fixture({0, 3, 6}, {"20261004", "06"}),

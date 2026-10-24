@@ -36,8 +36,8 @@ std::set<std::string> UkvTokensForPreset(const std::string& preset,
   if (preset == "minimal") return result;
   result.insert("pressure_at_mean_sea_level");
   result.insert("temperature_at_screen_level");
-  if (preset == "routing") return result;
   result.insert("wind_gust_at_10m");
+  if (preset == "routing") return result;
   result.insert("cloud_amount_of_total_cloud");
   if (forecast_hour > 0)
     result.insert(forecast_hour <= 54 ? "precipitation_accumulation-PT01H"
@@ -723,10 +723,10 @@ WeatherGenerateResult GenerateUkv(const UkvRequest& request, HttpGet download,
       if (request.preset != "minimal") {
         append("prmsl", source("pressure_at_mean_sea_level"));
         append("2t", source("temperature_at_screen_level"));
-      }
-      if (request.preset == "marine" || request.preset == "all") {
         append("gust", source("wind_gust_at_10m"), 1.0, std::string("surface"),
                0.0);
+      }
+      if (request.preset == "marine" || request.preset == "all") {
         append("tcc", source("cloud_amount_of_total_cloud"), 100.0,
                std::string("entireAtmosphere"), 0.0);
         if (hour > 0) {

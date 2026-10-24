@@ -465,9 +465,9 @@ std::size_t ExpectedMessageCount(const std::vector<int>& hours,
   std::size_t result = 0;
   for (const int hour : hours) {
     result += 2;
-    if (preset != "minimal") result += 2;
+    if (preset != "minimal") result += 3;
     if (preset == "marine" || preset == "all") {
-      result += 2;
+      ++result;
       if (hour > 0) ++result;
     }
     if (preset == "all") ++result;
@@ -478,7 +478,7 @@ std::size_t ExpectedMessageCount(const std::vector<int>& hours,
 std::string CacheFingerprint(const MetNoRequest& request, TimePoint reference,
                              const std::vector<int>& hours) {
   std::ostringstream value;
-  value << "metno-weather-cache-v1|generator-0.1.7|"
+  value << "metno-weather-cache-v2|routing-gusts|"
         << FormatUtcDateTime(reference) << '|' << request.dataset_url << '|'
         << std::setprecision(17) << request.bbox.west << ','
         << request.bbox.south << ',' << request.bbox.east << ','
@@ -963,10 +963,10 @@ WeatherGenerateResult GenerateMetNoNordic(const MetNoRequest& request,
       if (request.preset != "minimal") {
         append_scalar("air_pressure_at_sea_level", "prmsl");
         append_scalar("air_temperature_2m", "2t");
-      }
-      if (request.preset == "marine" || request.preset == "all") {
         append_scalar("wind_speed_of_gust", "gust", 1.0, std::string("surface"),
                       0.0);
+      }
+      if (request.preset == "marine" || request.preset == "all") {
         append_scalar("cloud_area_fraction", "tcc", 100.0,
                       std::string("entireAtmosphere"), 0.0);
         append_scalar("precipitation_amount", "tp", 1.0, std::string("surface"),

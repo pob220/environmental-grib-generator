@@ -49,6 +49,10 @@ int main() {
     r.step_hours = 1; r.hours = 60; r.current_source = "none";
     r.weather_preset = "minimal";
     Check(eg::EstimateEnvironment(r)["knownRecords"].asUInt64() == 57 * 2, "UKV hourly to 3-hourly handover");
+    r.weather_preset = "routing";
+    Check(eg::EstimateEnvironment(r)["knownRecords"].asUInt64() == 57 * 5,
+          "UKV routing estimate includes gusts at every forecast time");
+    r.weather_preset = "minimal";
     r.extend_forecast = true;
     e = eg::EstimateEnvironment(r);
     Check(!e["complete"].asBool() && !e.isMember("decodedBytes") &&
@@ -56,6 +60,9 @@ int main() {
     r.extend_forecast = false; r.hours = 48; r.weather_provider = "gfs";
     e = eg::EstimateEnvironment(r);
     Check(e["approximate"].asBool() && !e.isMember("fileUpperBytes"), "GFS packing unknown");
+    r.weather_preset = "routing";
+    Check(eg::EstimateEnvironment(r)["knownRecords"].asUInt64() == 49 * 5,
+          "GFS routing estimate includes gusts at every forecast time");
     r.weather_preset = "all";
     Check(!eg::EstimateEnvironment(r)["complete"].asBool(), "GFS multi-level inventory unknown");
     r.weather_provider = "existing-file";

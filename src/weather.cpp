@@ -41,6 +41,8 @@ constexpr const char* kHrrrBase =
     "https://nomads.ncep.noaa.gov/pub/data/nccf/com/hrrr/prod";
 
 const std::map<std::string, std::string> kRoutingFields{
+    {"var_GUST", "on"},
+    {"lev_surface", "on"},
     {"var_UGRD", "on"},
     {"var_VGRD", "on"},
     {"var_PRMSL", "on"},
@@ -75,6 +77,7 @@ const std::map<std::string, std::string> kWaveFields{{"var_HTSGW", "on"},
                                                      {"var_DIRPW", "on"},
                                                      {"lev_surface", "on"}};
 const std::map<std::string, std::string> kDwdRoutingFields{
+    {"10fg", "vmax_10m"},
     {"10u", "u_10m"}, {"10v", "v_10m"}, {"prmsl", "pmsl"}, {"2t", "t_2m"}};
 const std::map<std::string, std::string> kDwdMinimalFields{{"10u", "u_10m"},
                                                            {"10v", "v_10m"}};
@@ -88,6 +91,7 @@ const std::map<std::string, std::string> kDwdAllDisplayableFields{
     {"tp", "tot_prec"},     {"tcc", "clct"},     {"cape", "cape_ml"},
     {"2r", "relhum_2m"}};
 const std::map<std::string, std::string> kHrrrRoutingFields{
+    {"var_GUST", "on"},
     {"var_UGRD", "on"},
     {"var_VGRD", "on"},
     {"var_PRES", "on"},
@@ -1202,8 +1206,8 @@ std::set<std::pair<std::string, std::string>> HrrrFieldPairsForPreset(
   if (preset == "minimal") return result;
   result.insert({"TMP", "2 m above ground"});
   result.insert({"PRES", "surface"});
-  if (preset == "routing") return result;
   result.insert({"GUST", "surface"});
+  if (preset == "routing") return result;
   if (preset == "marine") {
     result.insert({"APCP", "surface"});
     result.insert({"TCDC", "entire atmosphere"});
@@ -1457,10 +1461,10 @@ std::vector<EcmwfFieldSelection> EcmwfFieldsForPreset(
   if (preset == "minimal") return fields;
   fields.push_back({"msl", "msl", "sfc", std::nullopt});
   fields.push_back({"2t", "2t", "sfc", std::nullopt});
+  if (!aifs) fields.push_back({"10fg", "10fg", "sfc", std::nullopt});
   if (preset == "routing") return fields;
   fields.push_back({"tp", "tp", "sfc", std::nullopt});
   fields.push_back({"tcc", "tcc", "sfc", std::nullopt});
-  if (!aifs) fields.push_back({"10fg", "10fg", "sfc", std::nullopt});
   if (preset == "marine") return fields;
   if (preset != "all")
     throw ValidationError(
