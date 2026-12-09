@@ -431,7 +431,7 @@ std::vector<unsigned char> NativeIconFixture(
     const std::array<double, 4>& values, int hour = 0,
     unsigned char grid_id = 1, bool bitmap = false) {
   const std::unique_ptr<codes_handle, decltype(&codes_handle_delete)> handle(
-      codes_handle_new_from_samples(nullptr, "regular_ll_sfc_grib2"),
+      grib_handle_new_from_samples(nullptr, "regular_ll_sfc_grib2"),
       codes_handle_delete);
   if (!handle) throw std::runtime_error("creating native ICON fixture");
   const auto set = [&](const char* key, long value) {
