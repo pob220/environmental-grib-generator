@@ -5,9 +5,11 @@
 #include <fstream>
 #include <functional>
 #include <iostream>
+#include <map>
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 #include <netcdf.h>
 #include <eccodes.h>
@@ -1131,17 +1133,32 @@ int main() {
   icon_request.cycle = "06";
   icon_request.date = "20260701";
   icon_request.preset = "minimal";
-  const auto latitudes = NativeIconFixture(
-      191, 1, 1, 0, {54, 54, 54.0625, 54.0625});
-  const auto longitudes = NativeIconFixture(
-      191, 2, 1, 0, {9, 9.0625, 9, 9.0625});
+  // Encode fixtures before starting the mock download workers. Some ecCodes
+  // builds share mutable state when creating handles from samples.
+  const eg::GFSCycle icon_cycle{"20260701", "06"};
+  std::map<std::string, std::vector<unsigned char>> icon_downloads;
+  const auto add_icon = [&](const std::string& name, long category,
+                            long parameter, long surface, long level,
+                            const std::array<double, 4>& values, int hour,
+                            bool bitmap = false) {
+    icon_downloads.emplace(eg::BuildDwdIconEuUrl(icon_cycle, hour, name),
+                           NativeIconFixture(category, parameter, surface,
+                                             level, values, hour, 1, bitmap));
+  };
+  add_icon("clat", 191, 1, 1, 0, {54, 54, 54.0625, 54.0625}, 0);
+  add_icon("clon", 191, 2, 1, 0, {9, 9.0625, 9, 9.0625}, 0);
+  for (int hour = 0; hour <= 1; ++hour) {
+    add_icon("u_10m", 2, 2, 103, 10, {1., 2., 3., 4.}, hour);
+    add_icon("v_10m", 2, 3, 103, 10, {5., 9999., 7., 8.}, hour, true);
+    add_icon("vmax_10m", 2, 22, 103, 10, {8., 9., 10., 11.}, hour);
+    add_icon("tot_prec", 1, 52, 1, 0, {0., 1., 2., 3.}, hour);
+    add_icon("pmsl", 3, 1, 101, 0, {101000., 101001., 101002., 101003.},
+             hour);
+    add_icon("t_2m", 0, 0, 103, 2, {288., 289., 290., 291.}, hour);
+    add_icon("clct", 6, 1, 1, 0, {10., 20., 30., 40.}, hour);
+  }
   const auto fetch_icon = [&](const std::string& url, double) {
-    if (url.find("/CLAT/") != std::string::npos) return latitudes;
-    if (url.find("/CLON/") != std::string::npos) return longitudes;
-    const int hour = url.find("PT001H") != std::string::npos ? 1 : 0;
-    if (url.find("/U_10M/") != std::string::npos)
-      return NativeIconFixture(2, 2, 103, 10, {1., 2., 3., 4.}, hour);
-    return NativeIconFixture(2, 3, 103, 10, {5., 9999., 7., 8.}, hour, 1, true);
+    return std::as_const(icon_downloads).at(url);
   };
   const auto icon = eg::GenerateDwdIconEu(icon_request, fetch_icon);
   Check(icon.message_count == 4 && icon.urls.size() == 6 &&
@@ -1179,32 +1196,20 @@ int main() {
   }
   const auto original_icon = eg::ScanGribMessages(icon_path);
   icon_request.overwrite = true;
+  const auto mismatch = NativeIconFixture(2, 3, 103, 10,
+                                          {5., 6., 7., 8.}, 1, 2);
   ExpectValidation([&] {
-    eg::GenerateDwdIconEu(icon_request, [&](const std::string& url, double timeout) {
-      if (url.find("/V_10M/") != std::string::npos &&
-          url.find("PT001H") != std::string::npos)
-        return NativeIconFixture(2, 3, 103, 10, {5., 6., 7., 8.}, 1, 2);
+    eg::GenerateDwdIconEu(icon_request,
+                         [&](const std::string& url, double timeout) {
+      if (url == eg::BuildDwdIconEuUrl(icon_cycle, 1, "v_10m"))
+        return mismatch;
       return fetch_icon(url, timeout);
     });
   }, "ICON-EU rejects a mismatched wind grid");
   Check(eg::ScanGribMessages(icon_path).byte_count == original_icon.byte_count,
         "failed ICON-EU replacement preserves completed file");
   icon_request.preset = "marine";
-  const auto marine_icon = eg::GenerateDwdIconEu(
-      icon_request, [&](const std::string& url, double timeout) {
-        const int hour = url.find("PT001H") != std::string::npos ? 1 : 0;
-        if (url.find("/VMAX_10M/") != std::string::npos)
-          return NativeIconFixture(2, 22, 103, 10, {8., 9., 10., 11.}, hour);
-        if (url.find("/TOT_PREC/") != std::string::npos)
-          return NativeIconFixture(1, 52, 1, 0, {0., 1., 2., 3.}, hour);
-        if (url.find("/PMSL/") != std::string::npos)
-          return NativeIconFixture(3, 1, 101, 0, {101000., 101001., 101002., 101003.}, hour);
-        if (url.find("/T_2M/") != std::string::npos)
-          return NativeIconFixture(0, 0, 103, 2, {288., 289., 290., 291.}, hour);
-        if (url.find("/CLCT/") != std::string::npos)
-          return NativeIconFixture(6, 1, 1, 0, {10., 20., 30., 40.}, hour);
-        return fetch_icon(url, timeout);
-      });
+  const auto marine_icon = eg::GenerateDwdIconEu(icon_request, fetch_icon);
   Check(marine_icon.message_count == 14,
         "ICON-EU converts gust and accumulation intervals with older ecCodes");
   std::filesystem::remove(icon_path);
