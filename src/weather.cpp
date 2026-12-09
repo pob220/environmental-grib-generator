@@ -1103,7 +1103,7 @@ IconField DecodeIconField(const std::vector<unsigned char>& bytes,
   int interval = 0;
   const auto product = key("productDefinitionTemplateNumber");
   if (name == "vmax_10m" || name == "tot_prec") {
-    if (product != 8 || key("numberOfTimeRanges") != 1 ||
+    if (product != 8 || key("numberOfTimeRange") != 1 ||
         key("typeOfStatisticalProcessing") != (name == "vmax_10m" ? 2 : 1))
       throw invalid("unexpected forecast statistic");
     if (hour != 0) {

@@ -438,6 +438,12 @@ std::vector<unsigned char> NativeIconFixture(
     Codes(codes_set_long(handle.get(), key, value));
   };
   set("centre", 78);
+  const bool gust = category == 2 && parameter == 22;
+  const bool precipitation = category == 1 && parameter == 52;
+  if (gust || precipitation) {
+    set("productDefinitionTemplateNumber", 8);
+    set("typeOfStatisticalProcessing", gust ? 2 : 1);
+  }
   set("gridDefinitionTemplateNumber", 101);
   set("numberOfGridUsed", 62);
   set("numberOfGridInReference", 1);
@@ -453,7 +459,11 @@ std::vector<unsigned char> NativeIconFixture(
   set("dataDate", 20260701);
   set("dataTime", 600);
   set("indicatorOfUnitOfTimeRange", 1);
-  set("forecastTime", hour);
+  set("forecastTime", gust || precipitation ? 0 : hour);
+  if (gust || precipitation) {
+    set("indicatorOfUnitForTimeRange", 1);
+    set("endStep", hour);
+  }
   set("bitsPerValue", 24);
   if (bitmap) {
     set("bitmapPresent", 1);
@@ -1179,6 +1189,24 @@ int main() {
   }, "ICON-EU rejects a mismatched wind grid");
   Check(eg::ScanGribMessages(icon_path).byte_count == original_icon.byte_count,
         "failed ICON-EU replacement preserves completed file");
+  icon_request.preset = "marine";
+  const auto marine_icon = eg::GenerateDwdIconEu(
+      icon_request, [&](const std::string& url, double timeout) {
+        const int hour = url.find("PT001H") != std::string::npos ? 1 : 0;
+        if (url.find("/VMAX_10M/") != std::string::npos)
+          return NativeIconFixture(2, 22, 103, 10, {8., 9., 10., 11.}, hour);
+        if (url.find("/TOT_PREC/") != std::string::npos)
+          return NativeIconFixture(1, 52, 1, 0, {0., 1., 2., 3.}, hour);
+        if (url.find("/PMSL/") != std::string::npos)
+          return NativeIconFixture(3, 1, 101, 0, {101000., 101001., 101002., 101003.}, hour);
+        if (url.find("/T_2M/") != std::string::npos)
+          return NativeIconFixture(0, 0, 103, 2, {288., 289., 290., 291.}, hour);
+        if (url.find("/CLCT/") != std::string::npos)
+          return NativeIconFixture(6, 1, 1, 0, {10., 20., 30., 40.}, hour);
+        return fetch_icon(url, timeout);
+      });
+  Check(marine_icon.message_count == 14,
+        "ICON-EU converts gust and accumulation intervals with older ecCodes");
   std::filesystem::remove(icon_path);
   const std::string hrrr_inventory =
       "1:0:d=20260701:UGRD:10 m above ground:anl:\n"

@@ -996,7 +996,8 @@ GribWriteSummary WriteRegularLatLonGrib2Chunk(
             field.step_type ? 8 : 0);
     SetLong(handle.get(), "typeOfGeneratingProcess", 2);
     SetLong(handle.get(), "generatingProcessIdentifier", 255);
-    if (field.short_name != "refc") {
+    if (field.short_name != "refc" && field.short_name != "10fg" &&
+        field.short_name != "tp") {
       SetString(handle.get(), "shortName", field.short_name);
     }
     const bool surface_wave = field.short_name == "swh" ||
@@ -1007,7 +1008,12 @@ GribWriteSummary WriteRegularLatLonGrib2Chunk(
                               field.short_name == "mwd";
     if (field.type_of_level)
       SetString(handle.get(), "typeOfLevel", *field.type_of_level);
-    else if (surface_wave)
+    else if (field.short_name == "10fg") {
+      SetString(handle.get(), "typeOfLevel", "heightAboveGround");
+      SetDouble(handle.get(), "level", 10);
+    } else if (field.short_name == "tp") {
+      SetString(handle.get(), "typeOfLevel", "surface");
+    } else if (surface_wave)
       // Older ecCodes samples retain heightAboveGround even after selecting
       // an ocean-wave parameter. Encode its surface level explicitly so
       // readers do not discard an otherwise valid wave field.
@@ -1061,6 +1067,11 @@ GribWriteSummary WriteRegularLatLonGrib2Chunk(
       SetLong(handle.get(), "discipline", 0);
       SetLong(handle.get(), "parameterCategory", 16);
       SetLong(handle.get(), "parameterNumber", 196);
+    } else if (field.short_name == "10fg") {
+      // Older parameter tables lack the 10 m gust concept on GRIB2 PDT 8.
+      SetLong(handle.get(), "discipline", 0);
+      SetLong(handle.get(), "parameterCategory", 2);
+      SetLong(handle.get(), "parameterNumber", 22);
     } else if (field.short_name == "tp") {
       // The generic sample maps "tp" to a centre-local parameter definition.
       SetLong(handle.get(), "discipline", 0);
