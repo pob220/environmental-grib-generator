@@ -2,11 +2,12 @@
 #include "environmental_grib/cancellation.h"
 
 #include <curl/curl.h>
-#include <bzlib.h>
+#include <eccodes.h>
 
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cmath>
 #include <cctype>
 #include <cstdio>
 #include <fstream>
@@ -14,6 +15,7 @@
 #include <iterator>
 #include <memory>
 #include <mutex>
+#include <numbers>
 #include <semaphore>
 #include <sstream>
 #include <set>
@@ -36,7 +38,7 @@ constexpr const char* kGfsWaveEndpoint =
 constexpr const char* kGfsProductionBase =
     "https://nomads.ncep.noaa.gov/pub/data/nccf/com/gfs/prod";
 constexpr const char* kDwdIconEuBase =
-    "https://opendata.dwd.de/weather/nwp/icon-eu/grib";
+    "https://opendata.dwd.de/weather/nwp/v1/m/icon-eu/p";
 constexpr const char* kHrrrBase =
     "https://nomads.ncep.noaa.gov/pub/data/nccf/com/hrrr/prod";
 
@@ -300,33 +302,6 @@ bool TransientCurlError(CURLcode status) {
 bool TransientHttpStatus(long status) {
   return status == 408 || status == 425 || status == 429 ||
          (status >= 500 && status <= 599);
-}
-
-std::vector<unsigned char> DecompressBzip2(
-    const std::vector<unsigned char>& compressed) {
-  if (compressed.empty())
-    throw ValidationError("DWD ICON-EU download returned empty response");
-  std::size_t capacity = std::max<std::size_t>(compressed.size() * 8, 1024);
-  constexpr std::size_t kLimit = 1024ULL * 1024ULL * 1024ULL;
-  while (capacity <= kLimit) {
-    std::vector<unsigned char> output(capacity);
-    unsigned int output_size = static_cast<unsigned int>(output.size());
-    const int status = BZ2_bzBuffToBuffDecompress(
-        reinterpret_cast<char*>(output.data()), &output_size,
-        const_cast<char*>(reinterpret_cast<const char*>(compressed.data())),
-        static_cast<unsigned int>(compressed.size()), 0, 0);
-    if (status == BZ_OK) {
-      output.resize(output_size);
-      return output;
-    }
-    if (status != BZ_OUTBUFF_FULL) {
-      throw ValidationError(
-          "DWD ICON-EU compressed GRIB could not be decompressed");
-    }
-    capacity *= 2;
-  }
-  throw ValidationError(
-      "DWD ICON-EU decompressed field exceeds 1 GiB safety limit");
 }
 
 Json::Value BboxJson(const BoundingBox& bbox) {
@@ -1026,11 +1001,235 @@ std::string BuildDwdIconEuUrl(const GFSCycle& cycle, int forecast_hour,
   std::transform(
       upper.begin(), upper.end(), upper.begin(),
       [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
-  return std::string(kDwdIconEuBase) + "/" + cycle.cycle + "/" + field +
-         "/icon-eu_europe_regular-lat-lon_single-level_" + cycle.date +
-         cycle.cycle + "_" + FormatHour(forecast_hour) + "_" + upper +
-         ".grib2.bz2";
+  const auto& date = cycle.date;
+  return std::string(kDwdIconEuBase) + "/" + upper + "/r/" +
+         date.substr(0, 4) + "-" + date.substr(4, 2) + "-" +
+         date.substr(6, 2) + "T" + cycle.cycle + "%3A00/s/PT" +
+         FormatHour(forecast_hour) + "H00M.grib2";
 }
+
+namespace {
+
+struct IconParameter {
+  long category;
+  long number;
+  long surface;
+  long level;
+};
+
+const std::map<std::string, IconParameter> kIconParameters{
+    {"clat", {191, 1, 1, 0}}, {"clon", {191, 2, 1, 0}},
+    {"u_10m", {2, 2, 103, 10}}, {"v_10m", {2, 3, 103, 10}},
+    {"vmax_10m", {2, 22, 103, 10}}, {"pmsl", {3, 1, 101, 0}},
+    {"t_2m", {0, 0, 103, 2}}, {"tot_prec", {1, 52, 1, 0}},
+    {"clct", {6, 1, 1, 0}}, {"cape_ml", {7, 6, 192, 0}},
+    {"relhum_2m", {1, 1, 103, 2}},
+};
+
+struct IconGrid {
+  std::array<unsigned char, 16> uuid;
+  long grid_number;
+  long position;
+  std::size_t count;
+  bool operator==(const IconGrid&) const = default;
+};
+
+struct IconField {
+  IconGrid grid;
+  std::vector<double> values;
+  std::vector<long> bitmap;
+  int interval_hours;
+
+  bool Missing(std::size_t index) const {
+    return (!bitmap.empty() && bitmap[index] == 0) ||
+           !std::isfinite(values[index]);
+  }
+};
+
+IconField DecodeIconField(const std::vector<unsigned char>& bytes,
+                          const std::string& name, TimePoint reference,
+                          int hour) {
+  const auto invalid = [&](const char* reason) {
+    return ValidationError("DWD ICON-EU " + name + " at +" +
+                           std::to_string(hour) + "h: " + reason);
+  };
+  using Handle = std::unique_ptr<codes_handle, decltype(&codes_handle_delete)>;
+  Handle handle(codes_handle_new_from_message(nullptr, bytes.data(), bytes.size()),
+                codes_handle_delete);
+  std::size_t message_size = 0;
+  if (!handle || codes_get_message_size(handle.get(), &message_size) ||
+      message_size != bytes.size())
+    throw invalid("expected one complete GRIB2 record");
+
+  const auto key = [&](const char* name) {
+    long value = 0;
+    if (codes_get_long(handle.get(), name, &value))
+      throw invalid(name);
+    return value;
+  };
+  const auto matches_time = [&](TimePoint time, const char* date_key,
+                                const char* time_key) {
+    const auto tm = UtcTime(static_cast<std::time_t>(
+        time.time_since_epoch().count()));
+    return key(date_key) == (tm.tm_year + 1900) * 10000 +
+                                (tm.tm_mon + 1) * 100 + tm.tm_mday &&
+           key(time_key) == tm.tm_hour * 100 + tm.tm_min;
+  };
+  const auto& parameter = kIconParameters.at(name);
+  if (key("edition") != 2 || key("centre") != 78 ||
+      key("gridDefinitionTemplateNumber") != 101 || key("discipline") != 0 ||
+      key("parameterCategory") != parameter.category ||
+      key("parameterNumber") != parameter.number ||
+      key("typeOfFirstFixedSurface") != parameter.surface ||
+      key("level") != parameter.level ||
+      !matches_time(reference, "dataDate", "dataTime") ||
+      !matches_time(reference + std::chrono::hours{hour}, "validityDate",
+                    "validityTime"))
+    throw invalid("unexpected grid, parameter, level or forecast time");
+
+  const auto count = key("numberOfDataPoints");
+  IconGrid grid{{}, key("numberOfGridUsed"), key("numberOfGridInReference"), 0};
+  std::size_t uuid_size = grid.uuid.size();
+  // Bound allocation before decoding and match the grid identity and position
+  // against CLAT/CLON before using their cell ordering.
+  if (count <= 0 || count > 2'000'000 ||
+      codes_get_bytes(handle.get(), "uuidOfHGrid", grid.uuid.data(),
+                      &uuid_size) ||
+      uuid_size != grid.uuid.size() ||
+      std::all_of(grid.uuid.begin(), grid.uuid.end(),
+                  [](auto byte) { return byte == 0; }))
+    throw invalid("invalid native grid identity or size");
+  grid.count = static_cast<std::size_t>(count);
+  int interval = 0;
+  const auto product = key("productDefinitionTemplateNumber");
+  if (name == "vmax_10m" || name == "tot_prec") {
+    if (product != 8 || key("numberOfTimeRanges") != 1 ||
+        key("typeOfStatisticalProcessing") != (name == "vmax_10m" ? 2 : 1))
+      throw invalid("unexpected forecast statistic");
+    if (hour != 0) {
+      const auto length = key("lengthOfTimeRange");
+      const auto unit = key("indicatorOfUnitForTimeRange");
+      const auto interval_hours = unit == 1 ? length :
+                                  unit == 0 && length % 60 == 0 ? length / 60 : 0;
+      if (interval_hours <= 0 || interval_hours > hour)
+        throw invalid("unsupported forecast interval");
+      interval = static_cast<int>(interval_hours);
+    }
+  } else if (product != 0) {
+    throw invalid("unexpected forecast product definition");
+  }
+
+  IconField result{grid, std::vector<double>(grid.count), {}, interval};
+  std::size_t size = grid.count;
+  if (codes_get_double_array(handle.get(), "values", result.values.data(),
+                             &size) || size != grid.count)
+    throw invalid("could not decode native values");
+  if (key("bitmapPresent")) {
+    result.bitmap.resize(grid.count);
+    if (codes_get_long_array(handle.get(), "bitmap", result.bitmap.data(),
+                             &size) || size != grid.count)
+      throw invalid("could not decode native bitmap");
+  }
+  return result;
+}
+
+using UnitVector = std::array<double, 3>;
+
+UnitVector IconUnitVector(double latitude, double longitude) {
+  constexpr double radians = std::numbers::pi / 180;
+  latitude *= radians;
+  longitude *= radians;
+  return {std::cos(latitude) * std::cos(longitude),
+          std::cos(latitude) * std::sin(longitude), std::sin(latitude)};
+}
+
+struct IconCell {
+  UnitVector position;
+  std::size_t index;
+};
+
+// A balanced k-d tree on the unit sphere finds the nearest native cell centre
+// without a latitude-dependent distance approximation.
+using CellIterator = std::vector<IconCell>::iterator;
+void IndexIconCells(CellIterator begin, CellIterator end, int axis = 0) {
+  if (end - begin < 2) return;
+  const auto middle = begin + (end - begin) / 2;
+  std::nth_element(begin, middle, end,
+                   [axis](const IconCell& a, const IconCell& b) {
+                     return a.position[axis] < b.position[axis];
+                   });
+  IndexIconCells(begin, middle, (axis + 1) % 3);
+  IndexIconCells(middle + 1, end, (axis + 1) % 3);
+}
+
+void NearestIconCell(CellIterator begin, CellIterator end,
+                     const UnitVector& target, double& best_distance,
+                     std::size_t& best_index, int axis = 0) {
+  if (begin == end) return;
+  const auto middle = begin + (end - begin) / 2;
+  const auto& point = middle->position;
+  const double split = target[axis] - point[axis];
+  double distance = 0;
+  for (std::size_t i = 0; i < target.size(); ++i) {
+    const double difference = target[i] - point[i];
+    distance += difference * difference;
+  }
+  if (distance < best_distance ||
+      (distance == best_distance && middle->index < best_index)) {
+    best_distance = distance;
+    best_index = middle->index;
+  }
+  const int next = (axis + 1) % 3;
+  if (split <= 0) {
+    NearestIconCell(begin, middle, target, best_distance, best_index, next);
+    if (split * split <= best_distance)
+      NearestIconCell(middle + 1, end, target, best_distance, best_index, next);
+  } else {
+    NearestIconCell(middle + 1, end, target, best_distance, best_index, next);
+    if (split * split <= best_distance)
+      NearestIconCell(begin, middle, target, best_distance, best_index, next);
+  }
+}
+
+std::vector<std::size_t> MapIconGrid(const IconField& latitudes,
+                                     const IconField& longitudes,
+                                     const RegularGrid& target) {
+  if (latitudes.grid != longitudes.grid)
+    throw ValidationError("DWD ICON-EU latitude and longitude grids differ");
+  std::vector<IconCell> cells;
+  cells.reserve(latitudes.grid.count);
+  for (std::size_t i = 0; i < latitudes.grid.count; ++i) {
+    const double lat = latitudes.values[i];
+    const double lon = longitudes.values[i];
+    if (latitudes.Missing(i) || longitudes.Missing(i) || std::abs(lat) > 90 ||
+        std::abs(lon) > 360)
+      throw ValidationError("DWD ICON-EU contains invalid grid coordinates");
+    cells.push_back({IconUnitVector(lat, lon), i});
+  }
+  IndexIconCells(cells.begin(), cells.end());
+  // Limit lookup to the native mesh near the edge of the supported region.
+  // A 7 km triangular mesh has a smaller centre-to-vertex distance than this.
+  const double max_chord = 2 * std::sin(8.0 / (2 * 6371.0));
+  const auto missing = latitudes.grid.count;
+  std::vector<std::size_t> mapping;
+  mapping.reserve(target.size());
+  for (const double lat : target.latitudes) {
+    CheckCancellation();
+    for (const double lon : target.longitudes) {
+      double distance = max_chord * max_chord;
+      auto index = missing;
+      NearestIconCell(cells.begin(), cells.end(), IconUnitVector(lat, lon),
+                      distance, index);
+      mapping.push_back(index);
+    }
+  }
+  if (std::all_of(mapping.begin(), mapping.end(),
+                  [missing](auto index) { return index == missing; }))
+    throw ValidationError("DWD ICON-EU grid does not cover the requested area");
+  return mapping;
+}
+
+}  // namespace
 
 WeatherGenerateResult GenerateDwdIconEu(const GFSRequest& request,
                                         HttpGet http_get,
@@ -1046,115 +1245,153 @@ WeatherGenerateResult GenerateDwdIconEu(const GFSRequest& request,
       DwdIconEuForecastHourSequence(request.hours, request.step_hours);
   const auto fields = DwdIconEuFieldsForPreset(request.preset);
   const auto cycles = DwdIconEuCycleCandidates(request, now);
-  if (request.dry_run) {
-    WeatherGenerateResult result{"dwd_icon_eu",
-                                 "DWD ICON-EU 7 km forecast via Open Data",
-                                 "icon_eu_regular_lat_lon_7km",
-                                 cycles.front(),
-                                 request.bbox,
-                                 hours,
-                                 request.output,
-                                 0,
-                                 0,
-                                 Json::Value(Json::objectValue),
-                                 {},
-                                 fields};
-    result.inspection["dry_run"] = true;
-    result.inspection["stream_valid"] = false;
-    for (int hour : hours)
-      for (const auto& [short_name, field] : fields) {
-        (void)short_name;
-        result.urls.push_back(BuildDwdIconEuUrl(cycles.front(), hour, field));
-      }
-    return result;
+  const auto grid = BuildRegularGrid(request.bbox, 0.0625);
+  const std::vector<std::string> coordinates{"clat", "clon"};
+  std::vector<std::string> names;
+  std::vector<std::string> short_names;
+  for (const auto& [short_name, field] : fields) {
+    names.push_back(field);
+    short_names.push_back(short_name);
   }
   if (!http_get) http_get = CurlHttpGet;
-  if (std::filesystem::exists(request.output) && !request.overwrite)
+  if (!request.dry_run && std::filesystem::exists(request.output) &&
+      !request.overwrite)
     throw ValidationError("output already exists; enable overwrite");
-  std::vector<std::vector<unsigned char>> segments;
-  std::vector<std::string> urls;
-  std::optional<GFSCycle> selected;
+
+  const auto temporary = TemporarySibling(request.output);
+  std::string last_error;
   for (const auto& cycle : cycles) {
-    try {
-      segments.clear();
-      urls.clear();
-      struct FieldRequest {
-        int hour{};
-        std::string field;
-      };
-      struct DownloadedField {
-        std::string url;
-        std::vector<unsigned char> data;
-      };
-      std::vector<FieldRequest> requests;
-      for (int hour : hours)
-        for (const auto& [short_name, field] : fields) {
-          (void)short_name;
-          requests.push_back({hour, field});
-        }
-      auto downloaded = ParallelMapOrdered(
-          requests, kDefaultDownloadConcurrency,
-          [&](const FieldRequest& request_field) {
-            const int hour = request_field.hour;
-            const auto& field = request_field.field;
+    WeatherGenerateResult result{
+        "dwd_icon_eu", "DWD ICON-EU 7 km native forecast, regridded to lat/lon",
+        "icon_eu_regular_lat_lon_7km", cycle, request.bbox, hours,
+        request.output, 0, 0, Json::Value(Json::objectValue), {}, fields};
+    for (const auto& field : coordinates)
+      result.urls.push_back(BuildDwdIconEuUrl(cycle, 0, field));
+    for (int hour : hours)
+      for (const auto& field : names)
+        result.urls.push_back(BuildDwdIconEuUrl(cycle, hour, field));
+
+    if (request.dry_run) {
+      result.inspection["dry_run"] = true;
+      result.inspection["stream_valid"] = false;
+      return result;
+    }
+
+    const auto reference = ParseUtcDateTime(
+        cycle.date.substr(0, 4) + "-" + cycle.date.substr(4, 2) + "-" +
+        cycle.date.substr(6, 2) + "T" + cycle.cycle + ":00:00Z");
+    const auto download_hour = [&](const std::vector<std::string>& batch,
+                                   int hour) {
+      return ParallelMapOrdered(batch, kDefaultDownloadConcurrency,
+          [&](const std::string& field) {
             const auto url = BuildDwdIconEuUrl(cycle, hour, field);
             Json::Value detail;
             detail["cycle"] = cycle.CycleTime();
             detail["hour"] = hour;
             detail["field"] = field;
-            Progress(progress, "downloading DWD ICON-EU field", detail);
-            auto compressed = http_get(url, request.timeout_seconds);
-            auto data = DecompressBzip2(compressed);
-            ValidateDownloaded(data, "DWD ICON-EU");
-            return DownloadedField{url, std::move(data)};
+            Progress(progress, "downloading DWD ICON-EU native field", detail);
+            try {
+              auto bytes = http_get(url, request.timeout_seconds);
+              ValidateDownloaded(bytes, "DWD ICON-EU");
+              return bytes;
+            } catch (const ValidationError& error) {
+              throw ValidationError(field + " at +" + std::to_string(hour) +
+                                    "h: " + error.what());
+            }
           });
-      for (auto& item : downloaded) {
-        urls.push_back(std::move(item.url));
-        segments.push_back(std::move(item.data));
+    };
+    const auto remove_temporary = [&] {
+      std::error_code ignored;
+      std::filesystem::remove(temporary, ignored);
+    };
+
+    try {
+      // Probe the complete last frame first; newer cycles can be unfinished
+      // or shorter. Reuse those downloads when writing the last frame.
+      auto last = download_hour(names, hours.back());
+      IconGrid source{};
+      std::vector<std::size_t> mapping;
+      {
+        const auto coords = download_hour(coordinates, 0);
+        const auto lats = DecodeIconField(coords[0], "clat", reference, 0);
+        const auto lons = DecodeIconField(coords[1], "clon", reference, 0);
+        source = lats.grid;
+        Progress(progress, "mapping DWD ICON-EU native grid", {});
+        mapping = MapIconGrid(lats, lons, grid);
       }
-      selected = cycle;
-      break;
-    } catch (const ValidationError&) {
+
+      const auto u_index = static_cast<std::size_t>(
+          std::find(names.begin(), names.end(), "u_10m") - names.begin());
+      const auto v_index = static_cast<std::size_t>(
+          std::find(names.begin(), names.end(), "v_10m") - names.begin());
+
+      for (int hour : hours) {
+        CheckCancellation();
+        const auto downloaded = hour == hours.back() ? std::move(last)
+                                                     : download_hour(names, hour);
+        std::vector<Grib2Field> output;
+        for (std::size_t i = 0; i < names.size(); ++i) {
+          const auto& name = names[i];
+          const auto field = DecodeIconField(downloaded[i], name, reference, hour);
+          if (field.grid != source)
+            throw ValidationError("DWD ICON-EU field uses a different native grid: " +
+                                  name);
+          Grib2Field regular;
+          regular.forecast_hour = hour;
+          regular.short_name = short_names[i];
+          regular.interval_hours = field.interval_hours;
+          if (field.interval_hours)
+            regular.step_type = name == "vmax_10m" ? "max" : "accum";
+          if (name == "pmsl") {
+            regular.type_of_level = "meanSea";
+            regular.level = 0;
+          } else if (name == "vmax_10m") {
+            regular.type_of_level = "heightAboveGround";
+            regular.level = 10;
+          }
+          regular.values.resize(grid.size());
+          regular.mask.resize(grid.size());
+          for (std::size_t j = 0; j < mapping.size(); ++j) {
+            const auto index = mapping[j];
+            if (index == source.count || field.Missing(index)) {
+              regular.mask[j] = 1;
+            } else {
+              regular.values[j] = field.values[index];
+            }
+          }
+          output.push_back(std::move(regular));
+        }
+        // ICON U/V are zonal and meridional. Use identical cells and masks
+        // for both components so the regular grid preserves the wind vector.
+        auto& u = output[u_index];
+        auto& v = output[v_index];
+        for (std::size_t j = 0; j < mapping.size(); ++j)
+          u.mask[j] = v.mask[j] = u.mask[j] || v.mask[j];
+        WriteRegularLatLonGrib2Chunk(grid, reference, output, temporary,
+                                     hour != hours.front());
+      }
+      const auto scan = ScanGribMessages(temporary);
+      if (scan.message_count != hours.size() * fields.size())
+        throw ValidationError("DWD ICON-EU output is incomplete");
+      result.byte_count = scan.byte_count;
+      result.message_count = scan.message_count;
+      result.inspection = InspectGrib(temporary);
+      result.inspection["native_grid_remapping"] = "nearest_cell_centre";
+      result.inspection["latitude_spacing_degrees"] = grid.latitude_spacing_deg;
+      result.inspection["longitude_spacing_degrees"] = grid.longitude_spacing_deg;
+      std::filesystem::rename(temporary, request.output);
+      return result;
+    } catch (const ValidationError& error) {
+      remove_temporary();
       if (request.cycle != "auto") throw;
+      last_error = cycle.CycleTime() + ": " + error.what();
+    } catch (...) {
+      remove_temporary();
+      throw;
     }
   }
-  if (!selected)
-    throw ValidationError("No complete DWD ICON-EU cycle was available");
-  std::filesystem::create_directories(request.output.parent_path().empty()
-                                          ? "."
-                                          : request.output.parent_path());
-  const auto temporary = TemporarySibling(request.output);
-  auto simple = temporary;
-  simple += ".simple.grib2";
-  try {
-    std::ofstream output(temporary, std::ios::binary | std::ios::trunc);
-    for (const auto& segment : segments)
-      output.write(reinterpret_cast<const char*>(segment.data()),
-                   static_cast<std::streamsize>(segment.size()));
-    output.close();
-    RepackGrib2ToSimplePacking(temporary, simple);
-    const auto scan = ScanGribMessages(simple);
-    const auto inspection = InspectGrib(simple);
-    std::filesystem::remove(temporary);
-    std::filesystem::rename(simple, request.output);
-    return {"dwd_icon_eu",
-            "DWD ICON-EU 7 km forecast via Open Data",
-            "icon_eu_regular_lat_lon_7km",
-            *selected,
-            request.bbox,
-            hours,
-            request.output,
-            scan.byte_count,
-            scan.message_count,
-            inspection,
-            urls,
-            fields};
-  } catch (...) {
-    std::error_code ignored;
-    std::filesystem::remove(temporary, ignored);
-    std::filesystem::remove(simple, ignored);
-    throw;
-  }
+  throw ValidationError("No complete DWD ICON-EU cycle was available. " +
+                        last_error);
 }
 
 std::vector<HrrrInventoryEntry> ParseHrrrInventory(const std::string& text) {

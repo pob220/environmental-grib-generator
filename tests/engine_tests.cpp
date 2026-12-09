@@ -1,14 +1,16 @@
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <filesystem>
 #include <fstream>
 #include <functional>
 #include <iostream>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <vector>
 #include <netcdf.h>
-#include <bzlib.h>
+#include <eccodes.h>
 #include <blosc.h>
 
 #include "environmental_grib/error.h"
@@ -420,16 +422,49 @@ void WriteMetNoFixture(const std::filesystem::path& path) {
   Nc(nc_close(file), "close MET Norway fixture");
 }
 
-std::vector<unsigned char> Bzip(const std::vector<unsigned char>& input) {
-  std::vector<unsigned char> output(input.size() + input.size() / 100 + 601);
-  unsigned int size = static_cast<unsigned int>(output.size());
-  const int status = BZ2_bzBuffToBuffCompress(
-      reinterpret_cast<char*>(output.data()), &size,
-      const_cast<char*>(reinterpret_cast<const char*>(input.data())),
-      static_cast<unsigned int>(input.size()), 9, 0, 30);
-  if (status != BZ_OK) throw std::runtime_error("test bzip compression failed");
-  output.resize(size);
-  return output;
+void Codes(int status) {
+  if (status) throw std::runtime_error(codes_get_error_message(status));
+}
+
+std::vector<unsigned char> NativeIconFixture(
+    long category, long parameter, long surface, long level,
+    const std::array<double, 4>& values, int hour = 0,
+    unsigned char grid_id = 1, bool bitmap = false) {
+  const std::unique_ptr<codes_handle, decltype(&codes_handle_delete)> handle(
+      codes_handle_new_from_samples(nullptr, "regular_ll_sfc_grib2"),
+      codes_handle_delete);
+  if (!handle) throw std::runtime_error("creating native ICON fixture");
+  const auto set = [&](const char* key, long value) {
+    Codes(codes_set_long(handle.get(), key, value));
+  };
+  set("centre", 78);
+  set("gridDefinitionTemplateNumber", 101);
+  set("numberOfGridUsed", 62);
+  set("numberOfGridInReference", 1);
+  std::array<unsigned char, 16> uuid{};
+  uuid[0] = grid_id;
+  std::size_t size = uuid.size();
+  Codes(codes_set_bytes(handle.get(), "uuidOfHGrid", uuid.data(), &size));
+  set("parameterCategory", category);
+  set("parameterNumber", parameter);
+  set("typeOfFirstFixedSurface", surface);
+  set("scaleFactorOfFirstFixedSurface", 0);
+  set("scaledValueOfFirstFixedSurface", level);
+  set("dataDate", 20260701);
+  set("dataTime", 600);
+  set("indicatorOfUnitOfTimeRange", 1);
+  set("forecastTime", hour);
+  set("bitsPerValue", 24);
+  if (bitmap) {
+    set("bitmapPresent", 1);
+    Codes(codes_set_double(handle.get(), "missingValue", 9999));
+  }
+  Codes(codes_set_double_array(handle.get(), "values", values.data(),
+                               values.size()));
+  const void* message = nullptr;
+  Codes(codes_get_message(handle.get(), &message, &size));
+  const auto* data = static_cast<const unsigned char*>(message);
+  return {data, data + size};
 }
 
 std::vector<unsigned char> BloscInt16(const std::vector<std::int16_t>& input) {
@@ -513,7 +548,7 @@ int main() {
             capabilities["weatherProviders"][5].asString() == "metno_nordic" &&
             capabilities["weatherPresets"][3].asString() == "all" &&
             capabilities["antimeridianBoundingBoxes"].asBool() &&
-            capabilities["generatorVersion"].asString() == "0.3.4",
+            capabilities["generatorVersion"].asString() == "0.4.1",
         "job protocol capabilities");
   int retry_attempts = 0;
   std::vector<int> retry_delays;
@@ -1073,23 +1108,78 @@ int main() {
       "GFS Wave falls back to official indexed field ranges");
   Check(eg::DwdIconEuForecastHourSequence(6, 3) == std::vector<int>({0, 3, 6}),
         "ICON-EU forecast cadence");
-  Check(eg::BuildDwdIconEuUrl({"20260701", "06"}, 3, "u_10m")
-                .find("2026070106_003_U_10M.grib2.bz2") != std::string::npos,
-        "ICON-EU URL parity");
+  Check(eg::BuildDwdIconEuUrl({"20260701", "06"}, 3, "u_10m") ==
+            "https://opendata.dwd.de/weather/nwp/v1/m/icon-eu/p/U_10M/r/"
+            "2026-07-01T06%3A00/s/PT003H00M.grib2",
+        "ICON-EU v1 native field URL");
   const auto icon_marine = eg::DwdIconEuFieldsForPreset("marine");
   Check(icon_marine.contains("10fg") && icon_marine.contains("tp") &&
             icon_marine.contains("tcc"),
         "ICON-EU marine preset includes comfort fields");
   const auto icon_path = Temp("icon.grb");
-  eg::GFSRequest icon_request{{-8.5, 50.5, -2.5, 56.5}, icon_path, 0};
+  eg::GFSRequest icon_request{{9, 54, 9.0625, 54.125}, icon_path, 1, 1};
   icon_request.cycle = "06";
   icon_request.date = "20260701";
-  const auto compressed_current = Bzip(weather_downloaded);
-  const auto icon = eg::GenerateDwdIconEu(
-      icon_request,
-      [&](const std::string&, double) { return compressed_current; });
-  Check(icon.message_count == 10 && icon.urls.size() == 5,
-        "ICON-EU decompression and atomic field assembly");
+  icon_request.preset = "minimal";
+  const auto latitudes = NativeIconFixture(
+      191, 1, 1, 0, {54, 54, 54.0625, 54.0625});
+  const auto longitudes = NativeIconFixture(
+      191, 2, 1, 0, {9, 9.0625, 9, 9.0625});
+  const auto fetch_icon = [&](const std::string& url, double) {
+    if (url.find("/CLAT/") != std::string::npos) return latitudes;
+    if (url.find("/CLON/") != std::string::npos) return longitudes;
+    const int hour = url.find("PT001H") != std::string::npos ? 1 : 0;
+    if (url.find("/U_10M/") != std::string::npos)
+      return NativeIconFixture(2, 2, 103, 10, {1., 2., 3., 4.}, hour);
+    return NativeIconFixture(2, 3, 103, 10, {5., 9999., 7., 8.}, hour, 1, true);
+  };
+  const auto icon = eg::GenerateDwdIconEu(icon_request, fetch_icon);
+  Check(icon.message_count == 4 && icon.urls.size() == 6 &&
+            icon.inspection["native_grid_remapping"] == "nearest_cell_centre",
+        "ICON-EU native grid conversion includes both forecast times");
+  {
+    const auto path = eg::PathToUtf8(icon_path);
+    const std::unique_ptr<std::FILE, decltype(&std::fclose)> file(
+        std::fopen(path.c_str(), "rb"), std::fclose);
+    for (int hour = 0; hour <= 1; ++hour) {
+      for (int component = 0; component < 2; ++component) {
+        int status = 0;
+        const std::unique_ptr<codes_handle, decltype(&codes_handle_delete)> handle(
+            codes_handle_new_from_file(nullptr, file.get(), PRODUCT_GRIB, &status),
+            codes_handle_delete);
+        Codes(status);
+        long grid_template = -1, relative = -1, valid_time = -1;
+        Codes(codes_get_long(handle.get(), "gridDefinitionTemplateNumber",
+                             &grid_template));
+        Codes(codes_get_long(handle.get(), "uvRelativeToGrid", &relative));
+        Codes(codes_get_long(handle.get(), "validityTime", &valid_time));
+        std::array<double, 6> values{};
+        std::array<long, 6> bitmap{};
+        std::size_t size = values.size();
+        Codes(codes_get_double_array(handle.get(), "values", values.data(), &size));
+        Codes(codes_get_long_array(handle.get(), "bitmap", bitmap.data(), &size));
+        Check(grid_template == 0 && relative == 0 &&
+                  valid_time == 600 + hour * 100 &&
+                  bitmap == std::array<long, 6>{1, 0, 1, 1, 1, 1} &&
+                  Near(values[0], component == 0 ? 1 : 5) &&
+                  Near(values[3], component == 0 ? 4 : 8),
+              "ICON-EU regular earth-relative vector values and shared bitmap");
+      }
+    }
+  }
+  const auto original_icon = eg::ScanGribMessages(icon_path);
+  icon_request.overwrite = true;
+  ExpectValidation([&] {
+    eg::GenerateDwdIconEu(icon_request, [&](const std::string& url, double timeout) {
+      if (url.find("/V_10M/") != std::string::npos &&
+          url.find("PT001H") != std::string::npos)
+        return NativeIconFixture(2, 3, 103, 10, {5., 6., 7., 8.}, 1, 2);
+      return fetch_icon(url, timeout);
+    });
+  }, "ICON-EU rejects a mismatched wind grid");
+  Check(eg::ScanGribMessages(icon_path).byte_count == original_icon.byte_count,
+        "failed ICON-EU replacement preserves completed file");
+  std::filesystem::remove(icon_path);
   const std::string hrrr_inventory =
       "1:0:d=20260701:UGRD:10 m above ground:anl:\n"
       "2:100:d=20260701:VGRD:10 m above ground:anl:\n"

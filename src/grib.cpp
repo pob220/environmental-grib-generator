@@ -1050,6 +1050,7 @@ GribWriteSummary WriteRegularLatLonGrib2Chunk(
     SetLong(handle.get(), "iScansNegatively", 0);
     SetLong(handle.get(), "jScansPositively", 1);
     SetLong(handle.get(), "jPointsAreConsecutive", 0);
+    SetLong(handle.get(), "uvRelativeToGrid", 0);
     SetLong(handle.get(), "bitsPerValue", 24);
     // Apply identities after level, interval and template keys.  Older
     // ecCodes releases may recalculate the parameter when one of those keys

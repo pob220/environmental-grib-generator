@@ -1,9 +1,8 @@
 cmake_minimum_required(VERSION 3.20)
-project(environmental_grib_generator VERSION 0.4.0 LANGUAGES CXX)
+project(environmental_grib_generator VERSION 0.4.1 LANGUAGES CXX)
 
 include(GNUInstallDirs)
 include(CTest)
-find_package(BZip2 REQUIRED)
 if(WIN32 OR ANDROID)
   if(ANDROID)
     # ecCodes' static Android export does not discover these transitive targets.
@@ -133,7 +132,7 @@ target_include_directories(environmental_grib_engine
     $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
 )
 target_link_libraries(environmental_grib_engine
-  PUBLIC ${ENVIRONMENTAL_GRIB_DEPENDENCIES} BZip2::BZip2
+  PUBLIC ${ENVIRONMENTAL_GRIB_DEPENDENCIES}
 )
 if(MSVC)
   target_compile_definitions(environmental_grib_engine PUBLIC NOMINMAX)

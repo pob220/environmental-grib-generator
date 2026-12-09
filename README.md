@@ -15,6 +15,11 @@ Norway caches account for the additional routing field. Hosted GFS failover
 requires the matching five-field cache service and rejects older results
 without gusts.
 
+Version 0.4.1 reads DWD ICON-EU's native triangular grid from Open Data v1.
+It maps the nearest native cell centre to each node of a regular latitude and
+longitude grid targeting 0.0625° spacing over the selected area. Eastward and
+northward wind components use the same source cell and missing-data mask.
+
 Version 0.3.4 shares download-area validation with both plugin interfaces and
 reports Copernicus authentication failures with safe, actionable messages.
 Invalid areas fail before authentication or downloads; custom and date-line
@@ -82,12 +87,12 @@ the upstream provider's unrestricted field inventory.
 ## Dependencies
 
 The engine uses maintained distribution libraries: ecCodes, JsonCpp, NetCDF-C,
-libcurl, Qhull, bzip2, Blosc, libzip and (for UKV) PROJ.
+libcurl, Qhull, Blosc, libzip and (for UKV) PROJ.
 
 Arch Linux development packages:
 
 ```sh
-sudo pacman -S cmake gcc eccodes jsoncpp netcdf curl qhull bzip2 blosc libzip proj
+sudo pacman -S cmake gcc eccodes jsoncpp netcdf curl qhull blosc libzip proj
 ```
 
 UKV is disabled explicitly if PROJ is unavailable. Other providers continue to

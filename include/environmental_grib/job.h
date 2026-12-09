@@ -10,7 +10,7 @@
 namespace environmental_grib {
 
 inline constexpr int kJobSchemaVersion = 1;
-inline constexpr const char* kGeneratorVersion = "0.3.4";
+inline constexpr const char* kGeneratorVersion = "0.4.1";
 
 struct GeneratorJob {
   int schema_version{kJobSchemaVersion};

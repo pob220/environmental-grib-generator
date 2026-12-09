@@ -21,7 +21,7 @@ required where both implementations use the same packing.
 | NOAA RTOFS regional/global files | Implemented | Inventory and curvilinear NetCDF/Qhull fixtures |
 | GFS and GFS Wave | Implemented | URL/cycle/atomic assembly fixtures and bounded live byte-identical GFS run |
 | HRRR | Implemented | Inventory/range/cadence fixtures |
-| ICON-EU | Implemented | URL/cadence/bzip2 fixtures |
+| ICON-EU | Implemented | Native-grid URLs, cadence, vector masks and atomic replacement |
 | ECMWF IFS/AIFS | Implemented | URL/index/range/field fixtures; AIFS remains experimental upstream |
 | Copernicus Global Waves | Implemented | Local NetCDF and remote packed-Zarr fixtures plus authenticated live 2 x 2 generation through the official waw4 fallback; ecCodes validated three GRIB2 wave messages. |
 | UKMO UKV | Implemented when PROJ is available | Projected multi-hour fixtures, partial-footprint GRIB bitmap coverage, reusable-map/streaming timing assertions, bounded Python differential run (maximum field difference 0.0028 in source units), and byte-identical pre/post-optimization live output |
